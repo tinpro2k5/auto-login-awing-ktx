@@ -8,9 +8,15 @@ type CookieJar = Map<string, CookieStore>;
 
 const ROUTER_LOGIN_URL = "http://186.186.0.1/login";
 const ROUTER_ROOT_URL = "http://186.186.0.1/";
+const ROUTER_STATUS_URL = "http://186.186.0.1/status";
 const CHECK_API_URL = "https://ex.login.net.vn/api-connect/check";
 const AWING_PORTAL_LOGIN_BASE = "http://v1.awingconnect.vn/login";
 const AWING_HARDCODED_SERIAL = "CC:2D:E0:19:00:6C"; // This value is not the same as the gateway MAC nor the BSSID. It comes from the check API response of a real login session and does not change across sessions.
+const LOCAL_AUTH_USERNAME = process.env.AWING_USERNAME?.trim() || "awing15-15";
+const LOCAL_AUTH_PASSWORD = process.env.AWING_PASSWORD ?? "Awing15-15@2023";
+const LOCAL_AUTH_DST = "http://v1.awingconnect.vn/Success";
+const DISABLE_LOCAL_LOGIN = process.env.AWING_DISABLE_LOCAL_LOGIN === "1";
+const ENABLE_TRIAL_FALLBACK = process.env.AWING_TRIAL_FALLBACK !== "0";
 const CONNECTIVITY_TEST_URL = "http://connectivitycheck.gstatic.com/generate_204";
 const CONNECTIVITY_TIMEOUT_MS = 3000;
 const EXPIRY_TIMEOUT_MS = 8000;
@@ -466,6 +472,114 @@ async function resolvePortalLoginUrlViaCheckApi(wifiInfo: Dict) {
   return pickPortalLoginUrl(checkJson);
 }
 
+function isUsableChapValue(value: string): boolean {
+  // Do NOT call .trim(): chap_id is a raw 0..255 byte and can legitimately be whitespace (e.g. \012 = LF, \040 = space).
+  return value.length > 0 && !value.startsWith("$(");
+}
+
+function computeMikrotikChapPassword(chapId: string, plainPassword: string, chapChallenge: string): string {
+  // parseWifiInfoFromRouterHtml decodes MikroTik octal escapes (e.g. \012, \245)
+  // into single 0..255 UTF-16 code units, so latin1 preserves the exact raw bytes.
+  const chapIdBuf = Buffer.from(chapId, "latin1");
+  const passwordBuf = Buffer.from(plainPassword, "utf8");
+  const challengeBuf = Buffer.from(chapChallenge, "latin1");
+  return crypto
+    .createHash("md5")
+    .update(Buffer.concat([chapIdBuf, passwordBuf, challengeBuf]))
+    .digest("hex");
+}
+
+function buildLocalAuthPlan(wifiInfo: Dict): {
+  action: string;
+  mode: "CHAP" | "PAP";
+  fields: Record<string, string>;
+} {
+  const action = String(wifiInfo["link-login-only"] ?? "").trim() || ROUTER_LOGIN_URL;
+  const chapId = String(wifiInfo["chap_id"] ?? "");
+  const chapChallenge = String(wifiInfo["chap_challenge"] ?? "");
+  const useChap = isUsableChapValue(chapId) && isUsableChapValue(chapChallenge);
+  const password = useChap
+    ? computeMikrotikChapPassword(chapId, LOCAL_AUTH_PASSWORD, chapChallenge)
+    : LOCAL_AUTH_PASSWORD;
+
+  return {
+    action,
+    mode: useChap ? "CHAP" : "PAP",
+    fields: {
+      username: LOCAL_AUTH_USERNAME,
+      password,
+      dst: LOCAL_AUTH_DST,
+      popup: "false"
+    }
+  };
+}
+
+function extractRouterLoginError(html: string): string | null {
+  const parsed = parseWifiInfoFromRouterHtml(html);
+  const err = String(parsed?.["error"] ?? "").trim();
+  return err || null;
+}
+
+function isPortalInterceptUrl(url: string): boolean {
+  return /adslfail\.viettel\.vn|186\.186\.0\.1\/login/i.test(url);
+}
+
+async function verifyUnlocked(jar: CookieJar): Promise<boolean> {
+  const state = await detectNetwork();
+  console.log("    connectivity state:", state);
+
+  const routerExpiry = await checkExpiryByFetch();
+  console.log("    router session:", routerExpiry);
+
+  try {
+    const v2 = await fetchWithCookies(ROUTER_STATUS_URL, {
+      method: "GET",
+      redirect: "manual"
+    }, jar);
+    console.log("    /status:", v2.status, "location:", v2.headers.get("location"));
+  } catch (e) {
+    console.log("    /status check failed:", e);
+  }
+
+  return state === "ONLINE" || routerExpiry === "ACTIVE";
+}
+
+async function submitRouterLoginForm(
+  action: string,
+  fields: Record<string, string>,
+  jar: CookieJar,
+  refererOrigin: string
+): Promise<boolean> {
+  const body = new URLSearchParams(fields).toString();
+  const loginRes = await fetchWithCookiesRetry(action, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: refererOrigin,
+      referer: `${refererOrigin}/`
+    },
+    body,
+    redirect: "manual"
+  }, jar, "Submit router login form", 1, 10_000);
+
+  const location = loginRes.headers.get("location");
+  console.log("    login POST status:", loginRes.status, "location:", location);
+
+  if (loginRes.status >= 200 && loginRes.status < 300) {
+    try {
+      const loginText = await loginRes.text();
+      const routerErr = extractRouterLoginError(loginText);
+      if (routerErr) {
+        console.warn("    router login error:", routerErr);
+      }
+    } catch {
+      // ignore body read error
+    }
+  }
+
+  return verifyUnlocked(jar);
+}
+
 async function resolvePortalLoginUrlFallback(wifiInfo: Dict): Promise<string | null> {
   const serialFromHardcoded = normalizeMac(AWING_HARDCODED_SERIAL);
   const serialFromEnv = process.env.AWING_SERIAL?.trim();
@@ -494,23 +608,24 @@ async function resolvePortalLoginUrlFallback(wifiInfo: Dict): Promise<string | n
   const chapIdRaw = String(wifiInfo["chap_id"] ?? "");
   const chapChallengeRaw = String(wifiInfo["chap_challenge"] ?? "");
 
-  if (!clientMacRaw || !clientIp || !chapIdRaw || !chapChallengeRaw) {
+  if (!clientMacRaw || !clientIp) {
     return null;
   }
 
-  const chapIdEsc = toOctalEscape(chapIdRaw);
-  const chapChallengeEsc = toOctalEscape(chapChallengeRaw);
-
-  const qs = new URLSearchParams({
+  const params: Record<string, string> = {
     serial,
     client_mac: normalizeMac(clientMacRaw),
     client_ip: clientIp,
     userurl: "",
-    login_url: ROUTER_LOGIN_URL,
-    chap_id: chapIdEsc,
-    chap_challenge: chapChallengeEsc
-  });
+    login_url: String(wifiInfo["link-login-only"] ?? "").trim() || ROUTER_LOGIN_URL
+  };
 
+  if (isUsableChapValue(chapIdRaw) && isUsableChapValue(chapChallengeRaw)) {
+    params.chap_id = toOctalEscape(chapIdRaw);
+    params.chap_challenge = toOctalEscape(chapChallengeRaw);
+  }
+
+  const qs = new URLSearchParams(params);
   return `${AWING_PORTAL_LOGIN_BASE}?${qs.toString()}`;
 }
 
@@ -555,41 +670,23 @@ async function warmupPortalContext(portalOrigin: string, portalLoginUrl: string,
   }
 }
 
-async function performLoginOnce(): Promise<boolean> {
-  const jar: CookieJar = new Map();
-
-  console.log("[1] GET router login page...");
-  const routerRes = await fetchWithCookies(ROUTER_LOGIN_URL, {
-    method: "GET",
-    redirect: "follow"
-  }, jar);
-  const routerHtml = await routerRes.text();
-  const wifiInfo = parseWifiInfoFromRouterHtml(routerHtml);
-  if (!wifiInfo) {
-    if (/you are logged in|\/status/i.test(routerHtml)) {
-      console.log("    already online (router says logged in), skip login");
-      return true;
-    }
-    throw new Error("Cannot parse wifiInfo from router login HTML");
-  }
-
-  const chapId = String(wifiInfo["chap_id"] ?? "");
-  const chapChallenge = String(wifiInfo["chap_challenge"] ?? "");
-  console.log("    chap_id:", chapId);
-  console.log("    chap_challenge head:", chapChallenge.slice(0, 30));
-
+async function performPortalLogin(wifiInfo: Dict, jar: CookieJar): Promise<boolean> {
   console.log("[2] Resolve portal login URL...");
   const portalLoginUrl = await resolvePortalLoginUrl(wifiInfo);
   console.log("    portal login:", formatPortalLoginUrlForLog(portalLoginUrl));
 
   console.log("[3] Open portal login page...");
-  await fetchWithCookiesRetry(portalLoginUrl, {
+  const portalRes = await fetchWithCookiesRetry(portalLoginUrl, {
     method: "GET",
     redirect: "follow",
     headers: {
       referer: "http://186.186.0.1/"
     }
   }, jar, "Open portal login page", 1, 15_000);
+
+  if (isPortalInterceptUrl(portalRes.url)) {
+    throw new Error(`Portal login page intercepted/redirected to ${portalRes.url}`);
+  }
 
   console.log("[4] Call Home/VerifyUrl to get contentAuthenForm...");
   const portalOrigin = new URL(portalLoginUrl).origin;
@@ -600,6 +697,7 @@ async function performLoginOnce(): Promise<boolean> {
     try {
       const res = await fetchWithCookiesRetry(`${portalOrigin}/Home/VerifyUrl`, {
         method: "POST",
+        redirect: "manual",
         headers: {
           accept: "application/json, text/javascript, */*; q=0.01",
           "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -608,6 +706,16 @@ async function performLoginOnce(): Promise<boolean> {
           "x-requested-with": "XMLHttpRequest"
         }
       }, jar, label, 2, 15_000);
+
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location") ?? "";
+        return {
+          res,
+          text: "",
+          json: null,
+          errCode: `REDIRECT:${loc || res.status}`
+        };
+      }
 
       const text = await res.text();
       return { res, text, json: parseJsonMaybe(text), errCode: "" };
@@ -631,13 +739,17 @@ async function performLoginOnce(): Promise<boolean> {
       console.warn(`[HTTP] Home/VerifyUrl error (${verify.errCode}), reloading context...`);
     }
     await sleep(400);
-    await fetchWithCookiesRetry(portalLoginUrl, {
+    const reloadRes = await fetchWithCookiesRetry(portalLoginUrl, {
       method: "GET",
       redirect: "follow",
       headers: {
         referer: "http://186.186.0.1/"
       }
     }, jar, "Reload portal login page", 1, 12_000);
+
+    if (isPortalInterceptUrl(reloadRes.url)) {
+      throw new Error(`Portal login reload intercepted/redirected to ${reloadRes.url}`);
+    }
 
     await warmupPortalContext(portalOrigin, portalLoginUrl, jar);
     await sleep(250);
@@ -669,35 +781,107 @@ async function performLoginOnce(): Promise<boolean> {
   console.log("    auth username:", fields.username);
   console.log("    auth password(hash):", fields.password);
 
-  console.log("[5] Submit router login form...");
-  const body = new URLSearchParams(fields).toString();
-  const loginRes = await fetchWithCookiesRetry(action, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      origin: portalOrigin,
-      referer: `${portalOrigin}/`
-    },
-    body,
-    redirect: "manual"
-  }, jar, "Submit router login form", 1, 10_000);
-  console.log("    login POST status:", loginRes.status, "location:", loginRes.headers.get("location"));
+  console.log("[5] Submit router login form (portal)...");
+  return submitRouterLoginForm(action, fields, jar, portalOrigin);
+}
 
-  console.log("[6] Verify connectivity...");
-  const state = await detectNetwork();
-  console.log("    connectivity state:", state);
-
-  try {
-    const v2 = await fetchWithCookies("http://186.186.0.1/status", {
-      method: "GET",
-      redirect: "manual"
-    }, jar);
-    console.log("    /status:", v2.status, "location:", v2.headers.get("location"));
-  } catch (e) {
-    console.log("    /status check failed:", e);
+async function performTrialLogin(wifiInfo: Dict, jar: CookieJar): Promise<boolean> {
+  const isTrial = String(wifiInfo["istrial"] ?? "").trim().toLowerCase() === "yes";
+  if (!isTrial) {
+    return false;
   }
 
-  return state === "ONLINE";
+  const macEsc =
+    String(wifiInfo["mac-esc"] ?? "").trim() ||
+    encodeURIComponent(String(wifiInfo["mac"] ?? "").trim());
+  if (!macEsc) {
+    return false;
+  }
+
+  const routerAction = String(wifiInfo["link-login-only"] ?? "").trim() || ROUTER_LOGIN_URL;
+  const trialUrl = `${routerAction}?username=T-${macEsc}&dst=${encodeURIComponent(ROUTER_STATUS_URL)}`;
+
+  console.log("[FALLBACK] Trying router trial login:", trialUrl);
+  const res = await fetchWithCookiesRetry(trialUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: {
+      referer: ROUTER_LOGIN_URL
+    }
+  }, jar, "Router trial login", 1, 10_000);
+  console.log("    trial GET status:", res.status, "location:", res.headers.get("location"));
+
+  return verifyUnlocked(jar);
+}
+
+async function performLoginOnce(): Promise<boolean> {
+  const jar: CookieJar = new Map();
+
+  console.log("[1] GET router login page...");
+  const routerRes = await fetchWithCookies(ROUTER_LOGIN_URL, {
+    method: "GET",
+    redirect: "follow"
+  }, jar);
+  const routerHtml = await routerRes.text();
+  const wifiInfo = parseWifiInfoFromRouterHtml(routerHtml);
+  if (!wifiInfo) {
+    if (/you are logged in|\/status/i.test(routerHtml)) {
+      console.log("    already online (router says logged in), skip login");
+      return true;
+    }
+    throw new Error("Cannot parse wifiInfo from router login HTML");
+  }
+
+  const chapId = String(wifiInfo["chap_id"] ?? "");
+  const chapChallenge = String(wifiInfo["chap_challenge"] ?? "");
+  console.log("    chap_id:", chapId ? `(len=${chapId.length})` : "(empty)");
+  console.log("    chap_challenge:", chapChallenge ? `(len=${chapChallenge.length})` : "(empty)");
+
+  if (!DISABLE_LOCAL_LOGIN) {
+    const localPlan = buildLocalAuthPlan(wifiInfo);
+    console.log(`[2] Local direct MikroTik login (${localPlan.mode})...`);
+    console.log("    auth form action:", localPlan.action);
+    console.log("    auth username:", localPlan.fields.username);
+    try {
+      const unlocked = await submitRouterLoginForm(
+        localPlan.action,
+        localPlan.fields,
+        jar,
+        "http://186.186.0.1"
+      );
+      if (unlocked) {
+        console.log(`    local direct login (${localPlan.mode}) succeeded!`);
+        return true;
+      }
+      console.warn("    local direct login did not unlock internet, falling back to portal...");
+    } catch (err) {
+      console.warn("    local direct login failed, falling back to portal:", err);
+    }
+  } else {
+    console.log("[2] Local direct login disabled (AWING_DISABLE_LOCAL_LOGIN=1), using portal...");
+  }
+
+  try {
+    const portalUnlocked = await performPortalLogin(wifiInfo, jar);
+    if (portalUnlocked) {
+      return true;
+    }
+  } catch (err) {
+    console.warn("    portal fallback failed:", err);
+    if (!ENABLE_TRIAL_FALLBACK) {
+      throw err;
+    }
+  }
+
+  if (ENABLE_TRIAL_FALLBACK) {
+    const trialUnlocked = await performTrialLogin(wifiInfo, jar);
+    if (trialUnlocked) {
+      console.log("    router trial login succeeded!");
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function runLoginFlow(): Promise<boolean> {
@@ -717,7 +901,8 @@ async function runLoginFlow(): Promise<boolean> {
     await sleep(AFTER_LOGIN_WAIT_MS);
 
     const after = await detectNetwork();
-    if (after === "ONLINE") {
+    const routerExpiry = after === "ONLINE" ? "ACTIVE" : await checkExpiryByFetch();
+    if (after === "ONLINE" || routerExpiry === "ACTIVE") {
       console.log("[MAIN] Internet unlocked successfully");
       return true;
     }
@@ -796,8 +981,19 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error("FATAL:", err);
-  process.exit(1);
-});
+export {
+  parseWifiInfoFromRouterHtml,
+  isUsableChapValue,
+  computeMikrotikChapPassword,
+  buildLocalAuthPlan,
+  extractRouterLoginError,
+  resolvePortalLoginUrlFallback
+};
+
+if (require.main === module) {
+  main().catch(err => {
+    console.error("FATAL:", err);
+    process.exit(1);
+  });
+}
 
